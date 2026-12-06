@@ -1,53 +1,71 @@
 --[[
     RemoteSwitch for The Last Caretaker
-    Pair electric junction boxes (cable extenders) on the boat with a remote switch,
-    then turn all of them off and on with one key. Uses each box's own button, so the
-    game handles the power exactly as when the player presses it.
+    Adds "Remote switch" to the build menu: the boat's main power switch. Aim its blueprint at
+    an electric junction box on the boat and press E to pair the box (again to unpair); pair as
+    many as you like. With at least one pairing it can be built on the boat. Flipping the built
+    switch turns its paired boxes off or on, each with its own button, so the game handles the
+    power exactly as when the player presses it. Sawing the switch apart removes its pairings.
 
-    PAIR_KEY    look at a junction box on the boat and press: paired / unpaired
-    TOGGLE_KEY  turns every paired box off, or on again when all are off
+    The built switch is an ordinary junction box to the game (the save keeps it as one); the mod
+    knows it by its save id in switches.txt and dresses it as the main switch every session.
 ]]
 
-local PAIR_KEY = "F8"
-local TOGGLE_KEY = "F9"
 local AIM_RANGE = 400       -- cm from the camera
-local AIM_COS = math.cos(math.rad(12))
-local PAIRS_FILE = "ue4ss/Mods/RemoteSwitch/pairs.txt"
+local AIM_COS = math.cos(math.rad(10))
+local MATCH_RANGE = 60      -- cm between where a remote switch was placed and the box that was built there
+local SWITCHES_FILE = "ue4ss/Mods/RemoteSwitch/switches.txt"
 local TITLE = "Remote switch"
+local DESCRIPTION = "The boat's main switch for the junction boxes you pair with it. Aim the blueprint at an electric junction box on the boat and press E to pair it."
 
+local SOURCE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity.DA_Cable_Extender_Electricity"
+local SOURCE_NAME = "DA_Cable_Extender_Electricity"
+local ITEM_NAME = "DA_RemoteSwitch"
+local CLONE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity." .. ITEM_NAME
+local ICON_ITEM = "DA_Module_Signal_Switch"
 local EXTENDER_CLASS = "BP_Cable_Extender_Socket_Electric_C"
+local MAIN_SWITCH = "/Game/Data/Switches/DA_BoatMainSwitch.DA_BoatMainSwitch"
+local PLACEMENT = "/Game/Blueprints/Fabrication/BP_FabricationPlacementComponent.BP_FabricationPlacementComponent_C"
 local MESSAGE_CLASS = "/Game/UI/Game/Message/BP_ResourceMessage.BP_ResourceMessage_C"
 local PERSIST_CLASS = "/Script/Voyage.VoyagePersistentActorComponent"
 local CAC_CLASS = "/Script/Engine.ChildActorComponent"
+local SCENE_CLASS = "/Script/Engine.SceneComponent"
+local MESH_CLASS = "/Script/Engine.StaticMeshComponent"
 local KML = "/Script/Engine.Default__KismetMathLibrary"
 local UTILS = "/Script/Voyage.Default__VoyageGameUtils"
 
+-- The box's button turned so that the main switch's plate lies on the surface the box stands on.
+local SWITCH_ROT = { Pitch = -90, pitch = -90, Yaw = 0, yaw = 0, Roll = 0, roll = 0 }
+local LEVER_ON_ROT = { Pitch = 0, pitch = 0, Yaw = 0, yaw = 0, Roll = 90, roll = 90 }
+local ONE = { X = 1, Y = 1, Z = 1 }
+local ZERO = { X = 0, Y = 0, Z = 0 }
+
 local function log(fmt, ...) print("[RemoteSwitch] " .. string.format(fmt, ...) .. "\n") end
 
--- Paired boxes by save id, in the order they were paired (their number).
-local pairs_ = {}
+---------------------------------------------------------------- saved switches
+
+-- Built remote switches: save id of the switch's box -> list of paired box save ids.
+local switches = {}
 
 local function load()
-    pairs_ = {}
-    local f = io.open(PAIRS_FILE, "r")
+    switches = {}
+    local f = io.open(SWITCHES_FILE, "r")
     if not f then return end
     for line in f:lines() do
-        local id = line:match("^%s*(%-?%d+)%s*$")
-        if id then pairs_[#pairs_ + 1] = id end
+        local ids = {}
+        for id in line:gmatch("%-?%d+") do ids[#ids + 1] = id end
+        if #ids > 0 then switches[table.remove(ids, 1)] = ids end
     end
     f:close()
 end
 
 local function save()
-    local f = io.open(PAIRS_FILE, "w")
-    if not f then log("cannot write %s", PAIRS_FILE) return end
-    for _, id in ipairs(pairs_) do f:write(id, "\n") end
+    local f = io.open(SWITCHES_FILE, "w")
+    if not f then log("cannot write %s", SWITCHES_FILE) return end
+    for id, paired in pairs(switches) do f:write(id, " ", table.concat(paired, " "), "\n") end
     f:close()
 end
 
-local function indexOf(id)
-    for i, v in ipairs(pairs_) do if v == id then return i end end
-end
+---------------------------------------------------------------- helpers
 
 local function localPC()
     local pc = FindFirstOf("VoyagePlayerController")
@@ -62,6 +80,24 @@ local function say(text)
     log("%s", text)
 end
 
+local function className(o) return o:GetClass():GetFName():ToString() end
+
+local function components(actor, cls)
+    local out = {}
+    for _, e in ipairs(actor:K2_GetComponentsByClass(StaticFindObject(cls)) or {}) do
+        local c = e
+        pcall(function() c = e:get() end)
+        out[#out + 1] = c
+    end
+    return out
+end
+
+local function meshName(c)
+    local n
+    pcall(function() n = c.StaticMesh:GetFName():ToString() end)
+    return n
+end
+
 local function idOf(actor)
     local pc = actor:GetComponentByClass(StaticFindObject(PERSIST_CLASS))
     if pc and pc:IsValid() then
@@ -70,38 +106,198 @@ local function idOf(actor)
     end
 end
 
+-- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
 local function onBoat(actor)
+    if className(actor):find("^BP_Boat") then return true end
     local p, n = actor:GetAttachParentActor(), 0
     while p and p:IsValid() and n < 8 do
-        if p:GetClass():GetFName():ToString():find("^BP_Boat") then return true end
+        if className(p):find("^BP_Boat") then return true end
         p, n = p:GetAttachParentActor(), n + 1
     end
     return false
 end
 
-local function buttonOf(box)
-    for _, e in ipairs(box:K2_GetComponentsByClass(StaticFindObject(CAC_CLASS)) or {}) do
-        local c = e
-        pcall(function() c = e:get() end)
+local function childSwitch(actor)
+    for _, c in ipairs(components(actor, CAC_CLASS)) do
         local sw = c.ChildActor
-        if sw and sw:IsValid() and sw.IsOn then return sw end
+        if sw and sw:IsValid() and sw.IsOn then return sw, c end
     end
 end
 
--- Every electric junction box in the world, with its save id.
+local function dist2(a, b) return (a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2 end
+
+local function indexOf(list, id)
+    for i, v in ipairs(list) do if v == id then return i end end
+end
+
+-- Every electric junction box in the world with a save id. Fetched fresh each time: a reference kept
+-- to an actor that has since been destroyed stays IsValid for a while and crashes the game when used.
 local function boxes()
     local out = {}
-    for _, m in ipairs(FindObjects(0, "VoyageModuleComponent", "", 0, 0x30, false) or {}) do
+    for _, a in ipairs(FindAllOf(EXTENDER_CLASS) or {}) do
         pcall(function()
-            local a = m:GetOwner()
-            if a and a:IsValid() and a:GetClass():GetFName():ToString() == EXTENDER_CLASS then
-                local id = idOf(a)
-                if id then out[#out + 1] = { actor = a, id = id } end
-            end
+            if not a:IsValid() then return end
+            local id = idOf(a)
+            if id then out[#out + 1] = { actor = a, id = id } end
         end)
     end
     return out
 end
+
+local function mainSwitchAsset()
+    local da = StaticFindObject(MAIN_SWITCH)
+    if da and da:IsValid() then return da end
+end
+
+---------------------------------------------------------------- the build menu item
+
+local cloneItem
+
+local function isRemoteItem(item)
+    return item and item:IsValid() and item:GetFName():ToString() == ITEM_NAME
+end
+
+-- The vault does not keep the clone through a save, so it is put back every session.
+local function ensureItem(pc)
+    local vault = pc:GetInventoryComponent(2)
+    if not (vault and vault:IsValid()) then return end
+    local src = StaticFindObject(SOURCE_ITEM)
+    if not (src and src:IsValid()) or vault:GetNumItems(src) < 1 then return end
+    if not (cloneItem and cloneItem:IsValid()) then
+        cloneItem = StaticFindObject(CLONE_ITEM)
+        if not (cloneItem and cloneItem:IsValid()) then
+            cloneItem = StaticConstructObject(src:GetClass(), src:GetOuter(), FName(ITEM_NAME), 0, 0, src, false, false, nil)
+            if not (cloneItem and cloneItem:IsValid()) then return end
+            cloneItem.Name = FText(TITLE)
+            cloneItem.Description = FText(DESCRIPTION)
+            pcall(function()
+                for _, e in ipairs(vault:GetAllItems() or {}) do
+                    local it = e
+                    pcall(function() it = e:get() end)
+                    if it:IsValid() and it:GetFName():ToString() == ICON_ITEM then cloneItem.Icon = it.Icon end
+                end
+            end)
+        end
+    end
+    if vault:GetNumItems(cloneItem) < 1 then
+        vault:AddItems({ [cloneItem] = 1 }, true, false, 0)
+        log("remote switch added to the build menu")
+    end
+end
+
+---------------------------------------------------------------- built switches
+
+local function convert(actor)
+    local da = mainSwitchAsset()
+    if not da then return end
+    local sw, swc = childSwitch(actor)
+    if not sw then return end
+    if sw.SwitchDataAsset:GetFName():ToString() ~= "DA_BoatMainSwitch" then
+        sw.SwitchDataAsset = da
+        sw:UserConstructionScript()
+        swc:K2_SetRelativeLocation(ZERO, false, {}, true)
+        swc:K2_SetRelativeRotation(SWITCH_ROT, false, {}, true)
+        for _, c in ipairs(components(actor, SCENE_CLASS)) do
+            local m = meshName(c)
+            if m == "cable_extender" or m == "SM_Socket_Electrical_Output" then c:SetVisibility(false, false) end
+            -- The box's collision cube stands over the plate and catches E before the lever; its grab box stays for grab and saw.
+            -- The socket views would offer "Connect" in the air.
+            if m == "SM_Cable_Extender" or className(c) == "VoyageModuleSocketViewComponent" then c:SetCollisionEnabled(0) end
+        end
+        -- The button's own base stays after the construction script adds the main switch's.
+        for _, c in ipairs(components(sw, MESH_CLASS)) do
+            if meshName(c) == "SM_RoundButtonBase" then c:SetVisibility(false, false) end
+        end
+        log("remote switch ready: %s", actor:GetFName():ToString())
+    end
+    return sw
+end
+
+-- Switches placed but not yet found as built boxes: { ids = paired, before = box ids and bpBefore = blueprints that
+-- already existed, bp = its blueprint, loc = where it stands, seen = when it was last seen }.
+local building = {}
+
+-- Remote switches found in this world: save id -> { sw = switch child, on = last state }.
+local remotes = {}
+local world
+
+-- Puts the given boxes in the given state with their own buttons.
+local function setPower(paired, on)
+    local total = 0
+    for _, b in ipairs(boxes()) do
+        if indexOf(paired, b.id) then
+            local btn = childSwitch(b.actor)
+            if btn then
+                total = total + 1
+                if btn:IsOn() ~= on then pcall(function() btn:ToggleSwitch() end) end
+            end
+        end
+    end
+    say(string.format("Power %s (%d junction box%s)", on and "on" or "off", total, total == 1 and "" or "es"))
+end
+
+local function scanSwitches(pc)
+    local key = pc:GetFullName() .. tostring(pc:GetAddress())
+    if key ~= world then world, remotes, building = key, {}, {} end
+    local found = {}
+    local changed = false
+    for _, b in ipairs(boxes()) do
+        pcall(function()
+            if not switches[b.id] then
+                for i, q in ipairs(building) do
+                    if q.loc and not q.before[b.id] and dist2(b.actor:K2_GetActorLocation(), q.loc) < MATCH_RANGE ^ 2 then
+                        switches[b.id] = q.ids
+                        table.remove(building, i)
+                        changed = true
+                        say(string.format("Remote switch built: %d junction box%s", #q.ids, #q.ids == 1 and "" or "es"))
+                        break
+                    end
+                end
+            end
+            if not switches[b.id] then return end
+            found[b.id] = true
+            local sw = convert(b.actor)
+            if not sw then return end
+            local r = remotes[b.id]
+            if r then r.sw, r.missing = sw, 0 else remotes[b.id] = { sw = sw, on = sw:IsOn(), missing = 0 } end
+        end)
+    end
+    for i = #building, 1, -1 do
+        local q = building[i]
+        if q.seen and os.time() - q.seen > 10 then table.remove(building, i) end
+    end
+    -- A switch seen in this world that is gone for a few seconds while the world stays was sawn apart (or scrapped).
+    for id, r in pairs(remotes) do
+        if not found[id] then r.missing = r.missing + 1 end
+        if r.missing >= 3 then
+            remotes[id] = nil
+            switches[id] = nil
+            changed = true
+            say("Remote switch removed, its pairings are gone")
+        end
+    end
+    if changed then save() end
+end
+
+local function watchSwitches()
+    for id, r in pairs(remotes) do
+        if r.missing == 0 then
+            local on = r.sw:IsOn()
+            if on ~= r.on then
+                r.on = on
+                if switches[id] then setPower(switches[id], on) end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- placement: pairing and building
+
+-- Boxes paired with the switch being placed.
+local pending = {}
+local aimed
+
+local function isRemoteBox(id) return switches[id] ~= nil end
 
 local function aimedBox()
     local pc = localPC()
@@ -111,75 +307,233 @@ local function aimedBox()
     local fw = StaticFindObject(KML):GetForwardVector(cam:GetCameraRotation())
     local best, bestCos
     for _, b in ipairs(boxes()) do
-        local l = b.actor:K2_GetActorLocation()
-        local d = { X = l.X - from.X, Y = l.Y - from.Y, Z = l.Z - from.Z }
-        local len = math.sqrt(d.X ^ 2 + d.Y ^ 2 + d.Z ^ 2)
-        if len > 1 and len < AIM_RANGE then
-            local c = (d.X * fw.X + d.Y * fw.Y + d.Z * fw.Z) / len
-            if c > AIM_COS and (not bestCos or c > bestCos) then best, bestCos = b, c end
+        if not isRemoteBox(b.id) then
+            local l = b.actor:K2_GetActorLocation()
+            local d = { X = l.X - from.X, Y = l.Y - from.Y, Z = l.Z - from.Z }
+            local len = math.sqrt(d.X ^ 2 + d.Y ^ 2 + d.Z ^ 2)
+            if len > 1 and len < AIM_RANGE then
+                local c = (d.X * fw.X + d.Y * fw.Y + d.Z * fw.Z) / len
+                if c > AIM_COS and (not bestCos or c > bestCos) and onBoat(b.actor) then best, bestCos = b, c end
+            end
         end
     end
     return best
 end
 
-local function pair()
-    local b = aimedBox()
-    if not b then say("Look at a junction box on the boat") return end
-    if not onBoat(b.actor) then say("Only junction boxes on the boat can be paired") return end
-    local i = indexOf(b.id)
-    if i then
-        table.remove(pairs_, i)
-        save()
-        say(string.format("Unpaired junction box %d", i))
-    else
-        pairs_[#pairs_ + 1] = b.id
-        save()
-        say(string.format("Paired: junction box %d", #pairs_))
+-- Parts of a hologram or blueprint by full name: original mesh, transform and material, and whether they show the remote switch.
+local parts_ = {}
+local holoLayout
+
+local function layout()
+    if holoLayout then return holoLayout end
+    local da = mainSwitchAsset()
+    if not da then return end
+    local K = StaticFindObject(KML)
+    local swT = K:MakeTransform(ZERO, SWITCH_ROT, ONE)
+    local onT = K:MakeTransform(ZERO, LEVER_ON_ROT, ONE)
+    holoLayout = {
+        base = da.SwitchBaseMesh,
+        lever = da.SwitchHandleMesh,
+        baseT = K:ComposeTransforms(da.SwitchBaseMeshTransform, swT),
+        leverT = K:ComposeTransforms(K:ComposeTransforms(da.SwitchHandleMeshTransform, onT), swT),
+    }
+    return holoLayout
+end
+
+local KIND = { cable_extender = "base", SM_RoundButton_Extender = "lever", SM_RoundButtonBase = "hide", SM_Socket_Electrical_Output = "hide" }
+
+local function partOf(m)
+    local key = m:GetFullName()
+    local h = parts_[key]
+    if not h then
+        local kind = KIND[meshName(m) or ""]
+        if not kind then return end
+        h = { mesh = m.StaticMesh, transform = m:GetRelativeTransform(), material = m:GetMaterial(0), kind = kind, remote = false }
+        parts_[key] = h
+    end
+    return h
+end
+
+-- Shows a junction box hologram or blueprint as the remote switch, or back. Every slot gets the
+-- placement's material (MID), or each part keeps its own effect material.
+local function swapParts(comps, remote, mid)
+    local list = {}
+    for _, m in ipairs(comps) do
+        local h = partOf(m)
+        if h then list[#list + 1] = { comp = m, h = h } end
+    end
+    if #list == 0 or list[1].h.remote == remote then return end
+    local L = remote and layout()
+    if remote and not L then return end
+    for _, p in ipairs(list) do
+        local m, h = p.comp, p.h
+        if h.kind == "hide" then
+            m:SetVisibility(not remote, false)
+        else
+            m:SetStaticMesh(remote and L[h.kind] or h.mesh)
+            m:K2_SetRelativeTransform(remote and L[h.kind .. "T"] or h.transform, false, {}, true)
+            local mat = mid or h.material
+            for i = 0, m:GetNumMaterials() - 1 do m:SetMaterial(i, mat) end
+        end
+        h.remote = remote
     end
 end
 
-local function toggle()
-    local found = {}
-    for _, b in ipairs(boxes()) do
-        if indexOf(b.id) then
-            local sw = buttonOf(b.actor)
-            if sw then found[#found + 1] = sw end
-        end
-    end
-    if #found == 0 then say("No paired junction boxes here") return end
-    local anyOn = false
-    for _, sw in ipairs(found) do if sw:IsOn() then anyOn = true end end
-    local n = 0
-    for _, sw in ipairs(found) do
-        if sw:IsOn() == anyOn then
-            pcall(function() sw:ToggleSwitch() end)
-            n = n + 1
-        end
-    end
-    say(string.format("Power %s (%d junction box%s)", anyOn and "off" or "on", n, n == 1 and "" or "es"))
+local function hologramComps(c)
+    local out = {}
+    pcall(function() c.Comps:ForEach(function(_, e) out[#out + 1] = e:get() end) end)
+    return out
 end
 
-local held = {}
-local function pressed(pc, key)
-    local ok, down = pcall(function() return pc:IsInputKeyDown({ KeyName = FName(key) }) end)
-    down = ok and down
-    local edge = down and not held[key]
-    held[key] = down
-    return edge
+local function blueprints()
+    local out = {}
+    for _, a in ipairs(FindAllOf("BP_Location_Fabricator_C") or {}) do
+        pcall(function()
+            local item = a.FabricationItemOrPattern
+            if a:IsValid() and item and item:IsValid() and item:GetFName():ToString() == SOURCE_NAME then out[#out + 1] = a end
+        end)
+    end
+    return out
 end
+
+-- A remote switch is built as a plain junction box (see onFabricate), so its blueprint is the new junction box
+-- blueprint that appeared after it was placed. It shows the remote switch while it builds.
+local function swapBlueprints()
+    if #building == 0 then return end
+    for _, a in ipairs(blueprints()) do
+        pcall(function()
+            local key = a:GetFullName()
+            local q
+            for _, e in ipairs(building) do if e.bp == key then q = e end end
+            if not q then
+                for _, e in ipairs(building) do if not e.bp and not e.bpBefore[key] and not q then q = e end end
+            end
+            if not q then return end
+            swapParts(components(a, MESH_CLASS), true)
+            if not q.bp then
+                -- Placed: the player goes on placing remote switches, not junction boxes.
+                local c = q.placement
+                if c and c:IsValid() and c.CurrentItem and c.CurrentItem:IsValid() and c.CurrentItem:GetFName():ToString() == SOURCE_NAME
+                    and cloneItem and cloneItem:IsValid() then
+                    c.CurrentItem = cloneItem
+                end
+            end
+            q.bp, q.loc, q.seen = key, a:K2_GetActorLocation(), os.time()
+        end)
+    end
+end
+
+local swappedHologram = false
+
+local function onPlacement(c)
+    if not isRemoteItem(c.CurrentItem) then
+        if swappedHologram then
+            swappedHologram = false
+            swapParts(hologramComps(c), false)
+        end
+        aimed = nil
+        return
+    end
+    swappedHologram = true
+    swapParts(hologramComps(c), true, c.DynamicMaterialInstance)
+    aimed = aimedBox()
+    if aimed then
+        c.CanPlace = true
+        c.FailureReason = FText("")
+        return
+    end
+    if #pending == 0 then
+        c.CanPlace = false
+        c.FailureReason = FText("Aim at a junction box on the boat and press E to pair it")
+        return
+    end
+    local boat = false
+    pcall(function()
+        local at = c.AttachToComponent
+        if at and at:IsValid() then
+            local owner = at:GetOwner()
+            boat = owner and owner:IsValid() and onBoat(owner)
+        end
+    end)
+    if not boat then
+        c.CanPlace = false
+        c.FailureReason = FText("Remote switch: build it on the boat")
+    elseif not c.CanPlace and c.FailureReason:ToString() == "Blocked output" then
+        -- The remote switch hides the box's sockets, so they may face anything.
+        c.CanPlace = true
+        c.FailureReason = FText("")
+    end
+end
+
+local function onFabricate(c)
+    if not isRemoteItem(c.CurrentItem) then return end
+    if aimed then
+        local b = aimed
+        local i = indexOf(pending, b.id)
+        if i then
+            table.remove(pending, i)
+            say(string.format("Unpaired junction box (%d paired)", #pending))
+        else
+            pending[#pending + 1] = b.id
+            say(string.format("Paired: junction box %d", #pending))
+        end
+        ExecuteInGameThread(function()
+            local ok, e = pcall(function() c:CancelFabrication({}, {}) end)
+            if not ok then log("cancel: %s", tostring(e)) end
+        end)
+        return
+    end
+    if #pending == 0 then return end
+    -- The game keeps the item of a build in its queue and task list, and a save that names the mod's item
+    -- cannot be loaded (even without the mod). So the remote switch is built as the plain junction box it is.
+    local src = StaticFindObject(SOURCE_ITEM)
+    if not (src and src:IsValid()) then return end
+    c.CurrentItem = src
+    local before, bpBefore = {}, {}
+    for _, b in ipairs(boxes()) do before[b.id] = true end
+    for _, a in ipairs(blueprints()) do bpBefore[a:GetFullName()] = true end
+    building[#building + 1] = { ids = pending, before = before, bpBefore = bpBefore, placement = c }
+    pending = {}
+    log("building a remote switch with %d pairings", #building[#building].ids)
+end
+
+local hooked = false
+local function hookPlacement()
+    if hooked or not FindFirstOf("BP_FabricationPlacementComponent_C") then return end
+    hooked = true
+    local ok, err = pcall(RegisterHook, PLACEMENT .. ":GenerateAndSetLocation", function(ctx)
+        local ok2, e = pcall(onPlacement, ctx:get())
+        if not ok2 then log("placement: %s", tostring(e)) end
+    end)
+    log("placement hook: %s", ok and "ok" or tostring(err))
+    ok, err = pcall(RegisterHook, PLACEMENT .. ":Fabricate", function(ctx)
+        local ok2, e = pcall(onFabricate, ctx:get())
+        if not ok2 then log("fabricate: %s", tostring(e)) end
+    end)
+    log("fabricate hook: %s", ok and "ok" or tostring(err))
+end
+
+---------------------------------------------------------------- main loop
 
 load()
-log("loaded, %d paired junction boxes; %s pairs, %s switches", #pairs_, PAIR_KEY, TOGGLE_KEY)
+local n = 0
+for _ in pairs(switches) do n = n + 1 end
+log("loaded, %d remote switches", n)
 
-LoopInGameThreadWithDelay(50, function()
+local tick = 0
+LoopInGameThreadWithDelay(100, function()
     local pc = localPC()
     if not pc then return end
-    if pressed(pc, PAIR_KEY) then
-        local ok, err = pcall(pair)
-        if not ok then log("pair: %s", tostring(err)) end
+    tick = tick + 1
+    if tick % 10 == 0 then
+        hookPlacement()
+        local ok, err = pcall(ensureItem, pc)
+        if not ok then log("item: %s", tostring(err)) end
+        ok, err = pcall(scanSwitches, pc)
+        if not ok then log("scan: %s", tostring(err)) end
     end
-    if pressed(pc, TOGGLE_KEY) then
-        local ok, err = pcall(toggle)
-        if not ok then log("toggle: %s", tostring(err)) end
-    end
+    local ok, err = pcall(watchSwitches)
+    if not ok then log("watch: %s", tostring(err)) end
+    ok, err = pcall(swapBlueprints)
+    if not ok then log("blueprints: %s", tostring(err)) end
 end)
