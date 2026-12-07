@@ -10,6 +10,7 @@
     knows it by its save id in switches.txt and dresses it as the main switch every session.
 ]]
 
+local VERSION = "1.0.0"
 local AIM_RANGE = 400       -- cm from the camera
 local AIM_COS = math.cos(math.rad(10))
 local MATCH_RANGE = 60      -- cm between where a remote switch was placed and the box that was built there
@@ -660,7 +661,7 @@ end
 load()
 local n = 0
 for _ in pairs(switches) do n = n + 1 end
-log("loaded, %d remote switches", n)
+log("%s loaded, %d remote switches", VERSION, n)
 
 local tick = 0
 LoopInGameThreadWithDelay(100, function()
