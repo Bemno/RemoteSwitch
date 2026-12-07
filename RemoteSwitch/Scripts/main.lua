@@ -1,6 +1,6 @@
 --[[
     RemoteSwitch for The Last Caretaker
-    Adds "Remote switch" to the build menu: the boat's main power switch. Aim its blueprint at
+    Adds "Remote switch" to the build menu from level 3: the boat's main power switch. Aim its blueprint at
     an electric junction box on the boat and press E to pair the box (again to unpair); pair as
     many as you like. With at least one pairing it can be built on the boat. Flipping the built
     switch turns its paired boxes off or on, each with its own button, so the game handles the
@@ -10,7 +10,9 @@
     knows it by its save id in switches.txt and dresses it as the main switch every session.
 ]]
 
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
+local UNLOCK_LEVEL = 3
+local GAMEPLAY_LIB = "/Script/Voyage.Default__VoyageGameplayBlueprintFunctionLibrary"
 local AIM_RANGE = 400       -- cm from the camera
 local AIM_COS = math.cos(math.rad(10))
 local MATCH_RANGE = 60      -- cm between where a remote switch was placed and the box that was built there
@@ -163,12 +165,17 @@ local function isRemoteItem(item)
     return item and item:IsValid() and item:GetFName():ToString() == ITEM_NAME
 end
 
--- The vault does not keep the clone through a save, so it is put back every session.
+-- The vault does not keep the clone through a save, so it is put back every session, from UNLOCK_LEVEL on.
 local function ensureItem(pc)
     local vault = pc:GetInventoryComponent(2)
     if not (vault and vault:IsValid()) then return end
+    if not (cloneItem and cloneItem:IsValid()) or vault:GetNumItems(cloneItem) < 1 then
+        local level = StaticFindObject(GAMEPLAY_LIB):GetLevelFromController(pc)
+        if level < UNLOCK_LEVEL then return end
+    end
     local src = StaticFindObject(SOURCE_ITEM)
-    if not (src and src:IsValid()) or vault:GetNumItems(src) < 1 then return end
+    if not (src and src:IsValid()) then src = LoadAsset(SOURCE_ITEM) end
+    if not (src and src:IsValid()) then return end
     if not (cloneItem and cloneItem:IsValid()) then
         cloneItem = StaticFindObject(CLONE_ITEM)
         if not (cloneItem and cloneItem:IsValid()) then
