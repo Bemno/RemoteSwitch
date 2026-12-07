@@ -6,10 +6,10 @@
     handles the power exactly as when the player presses it. Sawing the switch apart removes its
     pairings.
 
-    It is placed wherever the game finds a surface under it, not only on the boat: a switch is not a
-    socket (user 2026-12-07: it could not be placed at all, because it inherits the junction box's
-    rules). Built without a pairing it is placed too and switches nothing yet. In Caretakers
-    Multiplayer both players see and flip every switch.
+    It goes on the boat, where the boxes it pairs are, and needs at least one pairing. The
+    junction box it is under the hood would refuse "Blocked output" because of its sockets; the
+    switch hides those, so that one reason is accepted and every other refusal of the game stays.
+    In Caretakers Multiplayer both players see and flip every switch.
 
     The built switch is an ordinary junction box to the game (the save keeps it as one); the mod
     knows it by its save id in switches.txt and dresses it as the main switch every session.
@@ -23,7 +23,7 @@ local AIM_COS = math.cos(math.rad(20))
 local MATCH_RANGE = 60      -- cm between where a remote switch was placed and the box that was built there
 local SWITCHES_FILE = "ue4ss/Mods/RemoteSwitch/switches.txt"
 local TITLE = "Remote switch"
-local DESCRIPTION = "A switch for the junction boxes you pair with it. Aim the blueprint at an electric junction box and press E to pair it."
+local DESCRIPTION = "The boat's main switch for the junction boxes you pair with it. Aim the blueprint at an electric junction box on the boat and press E to pair it."
 
 local SOURCE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity.DA_Cable_Extender_Electricity"
 local SOURCE_NAME = "DA_Cable_Extender_Electricity"
@@ -120,6 +120,17 @@ local function idOf(actor)
 end
 
 -- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
+
+-- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
+local function onBoat(actor)
+    if className(actor):find("^BP_Boat") then return true end
+    local p, n = actor:GetAttachParentActor(), 0
+    while p and p:IsValid() and n < 8 do
+        if className(p):find("^BP_Boat") then return true end
+        p, n = p:GetAttachParentActor(), n + 1
+    end
+    return false
+end
 
 local function childSwitch(actor)
     for _, c in ipairs(components(actor, CAC_CLASS)) do
@@ -397,8 +408,6 @@ local function aimedBox()
     local fw = StaticFindObject(KML):GetForwardVector(cam:GetCameraRotation())
     local best, bestCos
     nearest, nearestD = nil, nil
-    -- Any electric junction box can be paired, not only one on the boat (user
-    -- 2026-12-07): a box on the Lazarus platform is as good as one in the hull.
     for _, b in ipairs(boxes()) do
         if not isRemoteBox(b.id) then
             local l = b.actor:K2_GetActorLocation()
@@ -407,7 +416,7 @@ local function aimedBox()
             if len < AIM_RANGE and (not nearestD or len < nearestD) then nearest, nearestD = b, len end
             if len > 1 and len < AIM_RANGE then
                 local c = (d.X * fw.X + d.Y * fw.Y + d.Z * fw.Z) / len
-                if c > AIM_COS and (not bestCos or c > bestCos) then best, bestCos = b, c end
+                if c > AIM_COS and (not bestCos or c > bestCos) and onBoat(b.actor) then best, bestCos = b, c end
             end
         end
     end
@@ -518,6 +527,7 @@ local function swapBlueprints()
 end
 
 local swappedHologram = false
+local lastRefused            -- the game's last refusal text, so it is logged once
 
 local function onPlacement(c)
     if not isRemoteItem(c.CurrentItem) then
@@ -536,27 +546,41 @@ local function onPlacement(c)
         c.FailureReason = FText("")
         return
     end
-    -- A remote switch is a junction box under the hood and inherits that box's rules: its
-    -- sockets must face nothing ("Blocked output") and it only went on the boat. It hides
-    -- those sockets and it is a switch, so neither applies - with both it could not be
-    -- placed at all (user 2026-12-07). What stays: it has to stand on something.
-    local attached = false
+    -- Boat only, as it was meant to be for now (Bemno, 2026-12-07). A junction box
+    -- under the hood would also refuse "Blocked output" because of its sockets; the
+    -- switch hides those, so that one reason is accepted. Every other refusal of the
+    -- game stays - a switch must not end up inside another part.
+    local reason = tostring(c.FailureReason)
+    local boat = false
     pcall(function()
         local at = c.AttachToComponent
-        attached = at and at:IsValid() and at:GetOwner() ~= nil
+        if at and at:IsValid() then
+            local owner = at:GetOwner()
+            boat = owner and owner:IsValid() and onBoat(owner)
+        end
     end)
-    if attached then
+    if #pending == 0 then
+        c.CanPlace = false
+        c.FailureReason = FText(nearest
+            and string.format("Aim at a junction box on the boat and press E to pair it (nearest box %d cm)", nearestD)
+            or "Aim at a junction box on the boat and press E to pair it")
+        return
+    end
+    if not boat then
+        c.CanPlace = false
+        c.FailureReason = FText("Remote switch: build it on the boat")
+        return
+    end
+    if not c.CanPlace and reason == "Blocked output" then
         c.CanPlace = true
         c.FailureReason = FText("")
         return
     end
-    c.CanPlace = false
-    if #pending == 0 then
-        c.FailureReason = FText(nearest
-            and string.format("Aim at a junction box and press E to pair it (nearest box %d cm)", nearestD)
-            or "Aim at a junction box and press E to pair it")
-    else
-        c.FailureReason = FText("Remote switch: needs a surface to stand on")
+    -- Anything else stays as the game says it: that text on screen is the answer to
+    -- "why can't I place it", and the log line makes it survive into a report.
+    if not c.CanPlace and reason ~= lastRefused then
+        lastRefused = reason
+        log("placement refused: %s (%d paired, on the boat)", reason, #pending)
     end
 end
 
@@ -578,9 +602,9 @@ local function onFabricate(c)
         end)
         return
     end
-    -- Placed without a pairing: it is a switch and switches nothing yet. Better than
-    -- refusing to place it (user 2026-12-07).
-    if #pending == 0 then say("Remote switch built: no junction box paired") end
+    -- As before: without a pairing the switch could do nothing, and there is no way
+    -- to pair it after it is built (Bemno, 2026-12-07).
+    if #pending == 0 then return end
     -- The game keeps the item of a build in its queue and task list, and a save that names the mod's item
     -- cannot be loaded (even without the mod). So the remote switch is built as the plain junction box it is.
     local src = StaticFindObject(SOURCE_ITEM)
