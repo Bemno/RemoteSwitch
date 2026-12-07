@@ -46,6 +46,10 @@ local function log(fmt, ...) print("[RemoteSwitch] " .. string.format(fmt, ...) 
 -- Built remote switches: save id of the switch's box -> list of paired box save ids.
 local switches = {}
 
+-- Co-op role from Caretakers Multiplayer: "host", "guest" or "" (none). The host owns the
+-- switches; the guest's switches.txt is left alone and its map comes from the host.
+local role = ""
+
 local function load()
     switches = {}
     local f = io.open(SWITCHES_FILE, "r")
@@ -59,6 +63,7 @@ local function load()
 end
 
 local function save()
+    if role == "guest" then return end
     local f = io.open(SWITCHES_FILE, "w")
     if not f then log("cannot write %s", SWITCHES_FILE) return end
     for id, paired in pairs(switches) do f:write(id, " ", table.concat(paired, " "), "\n") end
@@ -185,6 +190,74 @@ local function ensureItem(pc)
     end
 end
 
+---------------------------------------------------------------- co-op (Caretakers Multiplayer)
+-- CoopSync passes lines between the two games through files in its io folder (its mods.lua); a field
+-- "#<save id>" arrives as the receiving game's id of the same object, or "#?". The guest's lever is a
+-- junction box button that CoopSync already syncs, so the host sees it flip and turns the paired boxes,
+-- whose buttons CoopSync syncs back. The guest only dresses the switches the host names.
+
+local coopDir
+do
+    local cmd = ""
+    pcall(function() cmd = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):GetCommandLine():ToString() end)
+    coopDir = "ue4ss/Mods/CoopSync/io/" .. (cmd:match("%-coopRole=(%S+)") or cmd:match("%-coopIo=(%S+)") or "main") .. "/"
+end
+
+local function readRole()
+    local f = io.open(coopDir .. "mods_role.txt", "r")
+    if not f then return "" end
+    local r = f:read("*l") or ""
+    f:close()
+    return r
+end
+
+local function send(...)
+    local f = io.open(coopDir .. "mods_out.txt", "ab")
+    if not f then return end
+    f:write(table.concat({ "remoteswitch", ... }, "|"), "\n")
+    f:close()
+end
+
+local inOffset
+local function receive()
+    local out = {}
+    local f = io.open(coopDir .. "mods_in.txt", "rb")
+    if not f then return out end
+    local size = f:seek("end")
+    if not inOffset then inOffset = size end
+    if size < inOffset then inOffset = 0 end
+    if size > inOffset then
+        f:seek("set", inOffset)
+        local data = f:read(size - inOffset) or ""
+        local last = data:match(".*()\n")
+        if last then
+            inOffset = inOffset + last
+            for line in data:sub(1, last):gmatch("([^\n]*)\n") do
+                local fields = {}
+                for part in (line .. "|"):gmatch("([^|]*)|") do fields[#fields + 1] = part end
+                if fields[1] == "remoteswitch" then out[#out + 1] = fields end
+            end
+        end
+    end
+    f:close()
+    return out
+end
+
+local function hashed(ids)
+    local out = {}
+    for _, id in ipairs(ids) do out[#out + 1] = "#" .. id end
+    return out
+end
+
+local function sendAll()
+    local ids = {}
+    for id in pairs(switches) do ids[#ids + 1] = id end
+    send("all", table.unpack(hashed(ids)))
+end
+
+-- Switches the guest built, until the host names them: save id -> { ids = paired, t = when built }.
+local guestBuilt = {}
+
 ---------------------------------------------------------------- built switches
 
 local function convert(actor)
@@ -234,6 +307,7 @@ local function setPower(paired, on)
         end
     end
     say(string.format("Power %s (%d junction box%s)", on and "on" or "off", total, total == 1 and "" or "es"))
+    if role == "host" then send("power", on and "1" or "0", tostring(total)) end
 end
 
 local function scanSwitches(pc)
@@ -249,6 +323,10 @@ local function scanSwitches(pc)
                         switches[b.id] = q.ids
                         table.remove(building, i)
                         changed = true
+                        if role == "guest" then
+                            guestBuilt[b.id] = { ids = q.ids, t = os.time() }
+                            send("add", "#" .. b.id, table.unpack(hashed(q.ids)))
+                        end
                         say(string.format("Remote switch built: %d junction box%s", #q.ids, #q.ids == 1 and "" or "es"))
                         break
                     end
@@ -271,12 +349,18 @@ local function scanSwitches(pc)
         if not found[id] then r.missing = r.missing + 1 end
         if r.missing >= 3 then
             remotes[id] = nil
-            switches[id] = nil
-            changed = true
-            say("Remote switch removed, its pairings are gone")
+            -- The guest's map follows the host, who sees the same switch go.
+            if role ~= "guest" then
+                switches[id] = nil
+                changed = true
+                say("Remote switch removed, its pairings are gone")
+            end
         end
     end
-    if changed then save() end
+    if changed then
+        save()
+        if role == "host" then sendAll() end
+    end
 end
 
 local function watchSwitches()
@@ -285,7 +369,7 @@ local function watchSwitches()
             local on = r.sw:IsOn()
             if on ~= r.on then
                 r.on = on
-                if switches[id] then setPower(switches[id], on) end
+                if switches[id] and role ~= "guest" then setPower(switches[id], on) end
             end
         end
     end
@@ -513,6 +597,64 @@ local function hookPlacement()
     log("fabricate hook: %s", ok and "ok" or tostring(err))
 end
 
+---------------------------------------------------------------- co-op messages
+
+local function handleCoop(msg)
+    local kind = msg[2]
+    if kind == "all" and role == "guest" then
+        local map = {}
+        for i = 3, #msg do
+            local id = msg[i]:sub(2)
+            if id ~= "?" and id ~= "" then map[id] = {} guestBuilt[id] = nil end
+        end
+        for id, g in pairs(guestBuilt) do
+            if os.time() - g.t < 60 then map[id] = g.ids else guestBuilt[id] = nil end
+        end
+        switches = map
+    elseif kind == "add" and role == "host" then
+        local sw = (msg[3] or ""):sub(2)
+        if sw == "?" or sw == "" then return end
+        local ids = {}
+        for i = 4, #msg do
+            local id = msg[i]:sub(2)
+            if id ~= "?" and id ~= "" then ids[#ids + 1] = id end
+        end
+        local had = switches[sw]
+        if had and #had >= #ids then return end
+        switches[sw] = ids
+        save()
+        sendAll()
+        if not had then say(string.format("Remote switch built: %d junction box%s", #ids, #ids == 1 and "" or "es")) end
+    elseif kind == "power" and role == "guest" then
+        local total = tonumber(msg[4]) or 0
+        say(string.format("Power %s (%d junction box%s)", msg[3] == "1" and "on" or "off", total, total == 1 and "" or "es"))
+    end
+end
+
+local lastShare = 0
+local function coopTick()
+    local r = readRole()
+    if r ~= role then
+        local was = role
+        role = r
+        remotes, building, guestBuilt = {}, {}, {}
+        if r == "guest" then switches = {} elseif was == "guest" then load() end
+        log("co-op role: %s", r == "" and "none" or r)
+    end
+    for _, msg in ipairs(receive()) do
+        local ok, err = pcall(handleCoop, msg)
+        if not ok then log("co-op %s: %s", tostring(msg[2]), tostring(err)) end
+    end
+    if role == "" or os.time() - lastShare < 5 then return end
+    lastShare = os.time()
+    if role == "host" then sendAll() end
+    if role == "guest" then
+        for id, g in pairs(guestBuilt) do
+            if os.time() - g.t < 60 then send("add", "#" .. id, table.unpack(hashed(g.ids))) end
+        end
+    end
+end
+
 ---------------------------------------------------------------- main loop
 
 load()
@@ -527,6 +669,8 @@ LoopInGameThreadWithDelay(100, function()
     tick = tick + 1
     if tick % 10 == 0 then
         hookPlacement()
+        local okC, errC = pcall(coopTick)
+        if not okC then log("co-op: %s", tostring(errC)) end
         local ok, err = pcall(ensureItem, pc)
         if not ok then log("item: %s", tostring(err)) end
         ok, err = pcall(scanSwitches, pc)
