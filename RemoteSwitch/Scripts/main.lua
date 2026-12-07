@@ -1,24 +1,29 @@
 --[[
     RemoteSwitch for The Last Caretaker
     Adds "Remote switch" to the build menu from level 3: the boat's main power switch. Aim its blueprint at
-    an electric junction box on the boat and press E to pair the box (again to unpair); pair as
-    many as you like. With at least one pairing it can be built on the boat. Flipping the built
-    switch turns its paired boxes off or on, each with its own button, so the game handles the
-    power exactly as when the player presses it. Sawing the switch apart removes its pairings.
+    an electric junction box and press E to pair the box (again to unpair); pair as many as you like.
+    Flipping the built switch turns its paired boxes off or on, each with its own button, so the game
+    handles the power exactly as when the player presses it. Sawing the switch apart removes its
+    pairings.
+
+    It is placed wherever the game finds a surface under it, not only on the boat: a switch is not a
+    socket (user 2026-12-07: it could not be placed at all, because it inherits the junction box's
+    rules). Built without a pairing it is placed too and switches nothing yet. In Caretakers
+    Multiplayer both players see and flip every switch.
 
     The built switch is an ordinary junction box to the game (the save keeps it as one); the mod
     knows it by its save id in switches.txt and dresses it as the main switch every session.
 ]]
 
-local VERSION = "1.0.1"
+local VERSION = "1.1.0"
 local UNLOCK_LEVEL = 3
 local GAMEPLAY_LIB = "/Script/Voyage.Default__VoyageGameplayBlueprintFunctionLibrary"
-local AIM_RANGE = 400       -- cm from the camera
-local AIM_COS = math.cos(math.rad(10))
+local AIM_RANGE = 600       -- cm from the camera
+local AIM_COS = math.cos(math.rad(20))
 local MATCH_RANGE = 60      -- cm between where a remote switch was placed and the box that was built there
 local SWITCHES_FILE = "ue4ss/Mods/RemoteSwitch/switches.txt"
 local TITLE = "Remote switch"
-local DESCRIPTION = "The boat's main switch for the junction boxes you pair with it. Aim the blueprint at an electric junction box on the boat and press E to pair it."
+local DESCRIPTION = "A switch for the junction boxes you pair with it. Aim the blueprint at an electric junction box and press E to pair it."
 
 local SOURCE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity.DA_Cable_Extender_Electricity"
 local SOURCE_NAME = "DA_Cable_Extender_Electricity"
@@ -115,15 +120,6 @@ local function idOf(actor)
 end
 
 -- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
-local function onBoat(actor)
-    if className(actor):find("^BP_Boat") then return true end
-    local p, n = actor:GetAttachParentActor(), 0
-    while p and p:IsValid() and n < 8 do
-        if className(p):find("^BP_Boat") then return true end
-        p, n = p:GetAttachParentActor(), n + 1
-    end
-    return false
-end
 
 local function childSwitch(actor)
     for _, c in ipairs(components(actor, CAC_CLASS)) do
@@ -260,6 +256,7 @@ end
 local function sendAll()
     local ids = {}
     for id in pairs(switches) do ids[#ids + 1] = id end
+    log("co-op: sending %d remote switches", #ids)
     send("all", table.unpack(hashed(ids)))
 end
 
@@ -388,6 +385,7 @@ end
 -- Boxes paired with the switch being placed.
 local pending = {}
 local aimed
+local nearest, nearestD      -- closest box in reach, for the failure text
 
 local function isRemoteBox(id) return switches[id] ~= nil end
 
@@ -398,14 +396,18 @@ local function aimedBox()
     local from = cam:GetCameraLocation()
     local fw = StaticFindObject(KML):GetForwardVector(cam:GetCameraRotation())
     local best, bestCos
+    nearest, nearestD = nil, nil
+    -- Any electric junction box can be paired, not only one on the boat (user
+    -- 2026-12-07): a box on the Lazarus platform is as good as one in the hull.
     for _, b in ipairs(boxes()) do
         if not isRemoteBox(b.id) then
             local l = b.actor:K2_GetActorLocation()
             local d = { X = l.X - from.X, Y = l.Y - from.Y, Z = l.Z - from.Z }
             local len = math.sqrt(d.X ^ 2 + d.Y ^ 2 + d.Z ^ 2)
+            if len < AIM_RANGE and (not nearestD or len < nearestD) then nearest, nearestD = b, len end
             if len > 1 and len < AIM_RANGE then
                 local c = (d.X * fw.X + d.Y * fw.Y + d.Z * fw.Z) / len
-                if c > AIM_COS and (not bestCos or c > bestCos) and onBoat(b.actor) then best, bestCos = b, c end
+                if c > AIM_COS and (not bestCos or c > bestCos) then best, bestCos = b, c end
             end
         end
     end
@@ -534,26 +536,27 @@ local function onPlacement(c)
         c.FailureReason = FText("")
         return
     end
-    if #pending == 0 then
-        c.CanPlace = false
-        c.FailureReason = FText("Aim at a junction box on the boat and press E to pair it")
-        return
-    end
-    local boat = false
+    -- A remote switch is a junction box under the hood and inherits that box's rules: its
+    -- sockets must face nothing ("Blocked output") and it only went on the boat. It hides
+    -- those sockets and it is a switch, so neither applies - with both it could not be
+    -- placed at all (user 2026-12-07). What stays: it has to stand on something.
+    local attached = false
     pcall(function()
         local at = c.AttachToComponent
-        if at and at:IsValid() then
-            local owner = at:GetOwner()
-            boat = owner and owner:IsValid() and onBoat(owner)
-        end
+        attached = at and at:IsValid() and at:GetOwner() ~= nil
     end)
-    if not boat then
-        c.CanPlace = false
-        c.FailureReason = FText("Remote switch: build it on the boat")
-    elseif not c.CanPlace and c.FailureReason:ToString() == "Blocked output" then
-        -- The remote switch hides the box's sockets, so they may face anything.
+    if attached then
         c.CanPlace = true
         c.FailureReason = FText("")
+        return
+    end
+    c.CanPlace = false
+    if #pending == 0 then
+        c.FailureReason = FText(nearest
+            and string.format("Aim at a junction box and press E to pair it (nearest box %d cm)", nearestD)
+            or "Aim at a junction box and press E to pair it")
+    else
+        c.FailureReason = FText("Remote switch: needs a surface to stand on")
     end
 end
 
@@ -575,7 +578,9 @@ local function onFabricate(c)
         end)
         return
     end
-    if #pending == 0 then return end
+    -- Placed without a pairing: it is a switch and switches nothing yet. Better than
+    -- refusing to place it (user 2026-12-07).
+    if #pending == 0 then say("Remote switch built: no junction box paired") end
     -- The game keeps the item of a build in its queue and task list, and a save that names the mod's item
     -- cannot be loaded (even without the mod). So the remote switch is built as the plain junction box it is.
     local src = StaticFindObject(SOURCE_ITEM)
@@ -618,6 +623,9 @@ local function handleCoop(msg)
         for id, g in pairs(guestBuilt) do
             if os.time() - g.t < 60 then map[id] = g.ids else guestBuilt[id] = nil end
         end
+        local got = 0
+        for _ in pairs(map) do got = got + 1 end
+        if got ~= 0 then log("co-op: the host has %d remote switches", got) end
         switches = map
     elseif kind == "add" and role == "host" then
         local sw = (msg[3] or ""):sub(2)
