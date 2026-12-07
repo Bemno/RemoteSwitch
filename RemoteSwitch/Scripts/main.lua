@@ -6,16 +6,17 @@
     handles the power exactly as when the player presses it. Sawing the switch apart removes its
     pairings.
 
-    It goes on the boat, where the boxes it pairs are, and needs at least one pairing. The
-    junction box it is under the hood would refuse "Blocked output" because of its sockets; the
-    switch hides those, so that one reason is accepted and every other refusal of the game stays.
-    In Caretakers Multiplayer both players see and flip every switch.
+    It goes on the boat or at a location, never loose in the world, and it only ever switches
+    boxes at that same place. It needs at least one pairing. The junction box it is under the
+    hood would refuse "Blocked output" because of its sockets; the switch hides those, so that
+    one reason is accepted and every other refusal of the game stays. In Caretakers Multiplayer
+    both players see and flip every switch.
 
     The built switch is an ordinary junction box to the game (the save keeps it as one); the mod
     knows it by its save id in switches.txt and dresses it as the main switch every session.
 ]]
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 local UNLOCK_LEVEL = 3
 local GAMEPLAY_LIB = "/Script/Voyage.Default__VoyageGameplayBlueprintFunctionLibrary"
 local AIM_RANGE = 600       -- cm from the camera
@@ -23,7 +24,7 @@ local AIM_COS = math.cos(math.rad(20))
 local MATCH_RANGE = 60      -- cm between where a remote switch was placed and the box that was built there
 local SWITCHES_FILE = "ue4ss/Mods/RemoteSwitch/switches.txt"
 local TITLE = "Remote switch"
-local DESCRIPTION = "The boat's main switch for the junction boxes you pair with it. Aim the blueprint at an electric junction box on the boat and press E to pair it."
+local DESCRIPTION = "A switch for the junction boxes you pair with it, on the boat or at a location. It only switches boxes where it stands. Aim the blueprint at a box and press E to pair it."
 
 local SOURCE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity.DA_Cable_Extender_Electricity"
 local SOURCE_NAME = "DA_Cable_Extender_Electricity"
@@ -122,14 +123,27 @@ end
 -- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
 
 -- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
-local function onBoat(actor)
-    if className(actor):find("^BP_Boat") then return true end
-    local p, n = actor:GetAttachParentActor(), 0
-    while p and p:IsValid() and n < 8 do
-        if className(p):find("^BP_Boat") then return true end
-        p, n = p:GetAttachParentActor(), n + 1
+-- Where a part stands: the thing it hangs in that is a place - the boat or a location
+-- (BP_Location_*). The outermost parent when neither is found, nil when it hangs in nothing.
+local function hostOf(actor)
+    if not (actor and actor:IsValid()) then return end
+    local a, n, top = actor, 0, nil
+    while a and a:IsValid() and n < 8 do
+        local c = className(a)
+        if c:find("^BP_Boat") or c:find("BP_Location_", 1, true) then return a end
+        top = a
+        a, n = a:GetAttachParentActor(), n + 1
     end
-    return false
+    return top
+end
+
+-- The places a switch may stand on, and the only place its boxes may stand: the boat or a
+-- location. nil means "not at a place", which keeps the switch out of the open world.
+local function hostAt(actor)
+    local h = hostOf(actor)
+    if not (h and h:IsValid()) then return end
+    local c = className(h)
+    if c:find("^BP_Boat") or c:find("BP_Location_", 1, true) then return h end
 end
 
 local function childSwitch(actor)
@@ -310,17 +324,28 @@ local building = {}
 local remotes = {}
 local world
 
--- Puts the given boxes in the given state with their own buttons.
-local function setPower(paired, on)
-    local total = 0
+-- Puts the given boxes in the given state with their own buttons. A switch only reaches the
+-- boxes at its own place (Bemno, 2026-12-07). The rule is checked here, on every flip, because
+-- a pairing is only a box id and can come from anywhere: a switch taken to another place would
+-- otherwise work there too.
+local function setPower(paired, on, host)
+    local total, skipped = 0, 0
     for _, b in ipairs(boxes()) do
         if indexOf(paired, b.id) then
-            local btn = childSwitch(b.actor)
-            if btn then
-                total = total + 1
-                if btn:IsOn() ~= on then pcall(function() btn:ToggleSwitch() end) end
+            local bh = hostAt(b.actor)
+            if host and (not bh or bh:GetFullName() ~= host) then
+                skipped = skipped + 1
+            else
+                local btn = childSwitch(b.actor)
+                if btn then
+                    total = total + 1
+                    if btn:IsOn() ~= on then pcall(function() btn:ToggleSwitch() end) end
+                end
             end
         end
+    end
+    if skipped > 0 then
+        log("power: %d pairings stand at another place and stay untouched", skipped)
     end
     say(string.format("Power %s (%d junction box%s)", on and "on" or "off", total, total == 1 and "" or "es"))
     if role == "host" then send("power", on and "1" or "0", tostring(total)) end
@@ -385,7 +410,10 @@ local function watchSwitches()
             local on = r.sw:IsOn()
             if on ~= r.on then
                 r.on = on
-                if switches[id] and role ~= "guest" then setPower(switches[id], on) end
+                if switches[id] and role ~= "guest" then
+                    local h = hostAt(r.sw:GetOwner())
+                    setPower(switches[id], on, h and h:GetFullName() or nil)
+                end
             end
         end
     end
@@ -416,7 +444,7 @@ local function aimedBox()
             if len < AIM_RANGE and (not nearestD or len < nearestD) then nearest, nearestD = b, len end
             if len > 1 and len < AIM_RANGE then
                 local c = (d.X * fw.X + d.Y * fw.Y + d.Z * fw.Z) / len
-                if c > AIM_COS and (not bestCos or c > bestCos) and onBoat(b.actor) then best, bestCos = b, c end
+                if c > AIM_COS and (not bestCos or c > bestCos) and hostAt(b.actor) then best, bestCos = b, c end
             end
         end
     end
@@ -546,18 +574,15 @@ local function onPlacement(c)
         c.FailureReason = FText("")
         return
     end
-    -- Boat only, as it was meant to be for now (Bemno, 2026-12-07). A junction box
+    -- The boat or a location, not the open world (Bemno, 2026-12-07). A junction box
     -- under the hood would also refuse "Blocked output" because of its sockets; the
     -- switch hides those, so that one reason is accepted. Every other refusal of the
     -- game stays - a switch must not end up inside another part.
     local reason = tostring(c.FailureReason)
-    local boat = false
+    local host
     pcall(function()
         local at = c.AttachToComponent
-        if at and at:IsValid() then
-            local owner = at:GetOwner()
-            boat = owner and owner:IsValid() and onBoat(owner)
-        end
+        if at and at:IsValid() then host = hostAt(at:GetOwner()) end
     end)
     if #pending == 0 then
         c.CanPlace = false
@@ -566,9 +591,9 @@ local function onPlacement(c)
             or "Aim at a junction box on the boat and press E to pair it")
         return
     end
-    if not boat then
+    if not host then
         c.CanPlace = false
-        c.FailureReason = FText("Remote switch: build it on the boat")
+        c.FailureReason = FText("Remote switch: build it on the boat or at a location")
         return
     end
     if not c.CanPlace and reason == "Blocked output" then
