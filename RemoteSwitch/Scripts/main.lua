@@ -7,7 +7,8 @@
     pairings.
 
     It goes on the boat or at a location, never loose in the world, and it only ever switches
-    boxes at that same place. It needs at least one pairing. The junction box it is under the
+    boxes at that same place - everything under the boat counts as the boat, so a switch and its
+    boxes there always resolve to the same one. It needs at least one pairing. The junction box it is under the
     hood would refuse "Blocked output" because of its sockets; the switch hides those, so that
     one reason is accepted and every other refusal of the game stays. In Caretakers Multiplayer
     both players see and flip every switch.
@@ -123,27 +124,27 @@ end
 -- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
 
 -- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
--- Where a part stands: the thing it hangs in that is a place - the boat or a location
--- (BP_Location_*). The outermost parent when neither is found, nil when it hangs in nothing.
-local function hostOf(actor)
+-- The place a part stands in: the outermost actor it hangs in that is the boat or a location.
+--
+-- The boat wins at any depth, and always the OUTERMOST one, never the nearest. One vessel is made
+-- of several BP_Boat* actors (hull, deck, a lifeboat hanging in the davits), and a part on deck can
+-- sit inside a BP_Location_* actor (a fabricator's place). Taking the nearest would give a switch on
+-- the deck and a box in the hull two different places, and the boat case - which works today - would
+-- stop switching. So everything anywhere under the boat resolves to the same outermost boat, and
+-- the place of a boat switch and of its boxes is identical by construction.
+-- Otherwise the outermost location. nil when the chain names neither: the open world.
+local PLACE_DEPTH = 32    -- deeper than the walk ever needs, so the limit is never why two parts differ
+local function hostAt(actor)
     if not (actor and actor:IsValid()) then return end
-    local a, n, top = actor, 0, nil
-    while a and a:IsValid() and n < 8 do
+    local a, n, boat, loc = actor, 0, nil, nil
+    while a and a:IsValid() and n <= PLACE_DEPTH do
         local c = className(a)
-        if c:find("^BP_Boat") or c:find("BP_Location_", 1, true) then return a end
-        top = a
+        if c:find("^BP_Boat") then boat = a
+        elseif c:find("BP_Location_", 1, true) then loc = a end
         a, n = a:GetAttachParentActor(), n + 1
     end
-    return top
-end
-
--- The places a switch may stand on, and the only place its boxes may stand: the boat or a
--- location. nil means "not at a place", which keeps the switch out of the open world.
-local function hostAt(actor)
-    local h = hostOf(actor)
-    if not (h and h:IsValid()) then return end
-    local c = className(h)
-    if c:find("^BP_Boat") or c:find("BP_Location_", 1, true) then return h end
+    local place = boat or loc
+    if place and place:IsValid() then return place end
 end
 
 local function childSwitch(actor)
@@ -344,9 +345,10 @@ local function setPower(paired, on, host)
             end
         end
     end
-    if skipped > 0 then
-        log("power: %d pairings stand at another place and stay untouched", skipped)
-    end
+    -- Every flip says which place the switch resolved to, with the actor's class name in it, so one
+    -- test tells whether BP_Location_* is the right guess and whether both sides split (2026-12-07).
+    log("power %s: place %s, %d boxes here, %d elsewhere", on and "on" or "off",
+        host or "none (no place in the switch's chain)", total, skipped)
     say(string.format("Power %s (%d junction box%s)", on and "on" or "off", total, total == 1 and "" or "es"))
     if role == "host" then send("power", on and "1" or "0", tostring(total)) end
 end
