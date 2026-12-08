@@ -6,10 +6,12 @@
     handles the power exactly as when the player presses it. Sawing the switch apart removes its
     pairings.
 
-    It goes on the boat, where the boxes it pairs are, and needs at least one pairing. The
-    junction box it is under the hood would refuse "Blocked output" because of its sockets; the
-    switch hides those, so that one reason is accepted and every other refusal of the game stays.
-    In Caretakers Multiplayer both players see and flip every switch.
+    A switch and its boxes share a place: the boat (anywhere on it, wherever the boat is), or a
+    location of the map (the game's own places, the ones that greet the player on arrival, each
+    within its arrival distance). A switch only ever turns boxes at its own place. It needs at
+    least one pairing. The junction box it is under the hood would refuse "Blocked output" because
+    of its sockets; the switch hides those, so that one reason is accepted and every other refusal
+    of the game stays. In Caretakers Multiplayer both players see and flip every switch.
 
     The built switch is an ordinary junction box to the game (the save keeps it as one); the mod
     knows it by its save id in switches.txt and dresses it as the main switch every session.
@@ -23,7 +25,9 @@ local AIM_COS = math.cos(math.rad(20))
 local MATCH_RANGE = 60      -- cm between where a remote switch was placed and the box that was built there
 local SWITCHES_FILE = "ue4ss/Mods/RemoteSwitch/switches.txt"
 local TITLE = "Remote switch"
-local DESCRIPTION = "The boat's main switch for the junction boxes you pair with it. Aim the blueprint at an electric junction box on the boat and press E to pair it."
+local DESCRIPTION = "A main switch for the junction boxes you pair with it, on the boat or at a location. Aim the blueprint at an electric junction box and press E to pair it."
+local LOCATION_TYPE = 5     -- EVoyageLocatorType::Location
+local LOCATOR_REFRESH = 30  -- s between reads of the map's locations
 
 local SOURCE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity.DA_Cable_Extender_Electricity"
 local SOURCE_NAME = "DA_Cable_Extender_Electricity"
@@ -120,8 +124,6 @@ local function idOf(actor)
 end
 
 -- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
-
--- An actor without a parent gives an empty UObject that crashes on any call: always IsValid first.
 local function onBoat(actor)
     if className(actor):find("^BP_Boat") then return true end
     local p, n = actor:GetAttachParentActor(), 0
@@ -130,6 +132,49 @@ local function onBoat(actor)
         p, n = p:GetAttachParentActor(), n + 1
     end
     return false
+end
+
+-- The map's locations, kept as plain values: { key, name, loc, radius }. FindClosestLocator crashes the game.
+local locations, locationsRead = {}, -LOCATOR_REFRESH
+
+local function readLocations()
+    if os.time() - locationsRead < LOCATOR_REFRESH then return end
+    locationsRead = os.time()
+    local out = {}
+    for _, l in ipairs(FindAllOf("VoyageLocatorComponent") or {}) do
+        pcall(function()
+            if not l:IsValid() then return end
+            local p = l.properties
+            local c = p.Config
+            if p.bUseConfigAsset and p.ConfigAsset and p.ConfigAsset:IsValid() then c = p.ConfigAsset.Config end
+            if c.Type ~= LOCATION_TYPE or c.bIsVirtual or not (c.ArrivalDistance > 0) then return end
+            local name = p.DisplayName:ToString()
+            out[#out + 1] = { key = p.Name:ToString(), name = name ~= "" and name or p.Name:ToString(),
+                loc = l:K2_GetComponentLocation(), radius = c.ArrivalDistance }
+        end)
+    end
+    if #out > 0 then locations = out end
+end
+
+-- Where a thing stands: "boat", or the key of the nearest location whose arrival distance it is within, or nil.
+local function placeAt(pos)
+    local best, bestD
+    for _, l in ipairs(locations) do
+        local d = math.sqrt((pos.X - l.loc.X) ^ 2 + (pos.Y - l.loc.Y) ^ 2 + (pos.Z - l.loc.Z) ^ 2)
+        if d <= l.radius and (not bestD or d < bestD) then best, bestD = l.key, d end
+    end
+    return best
+end
+
+local function placeOf(actor)
+    if onBoat(actor) then return "boat" end
+    return placeAt(actor:K2_GetActorLocation())
+end
+
+local function placeName(place)
+    if place == "boat" then return "the boat" end
+    for _, l in ipairs(locations) do if l.key == place then return l.name end end
+    return place or "nowhere"
 end
 
 local function childSwitch(actor)
@@ -264,10 +309,14 @@ local function hashed(ids)
     return out
 end
 
+local sentCount, gotCount
 local function sendAll()
     local ids = {}
     for id in pairs(switches) do ids[#ids + 1] = id end
-    log("co-op: sending %d remote switches", #ids)
+    if #ids ~= sentCount then
+        sentCount = #ids
+        log("co-op: sending %d remote switches", #ids)
+    end
     send("all", table.unpack(hashed(ids)))
 end
 
@@ -310,18 +359,24 @@ local building = {}
 local remotes = {}
 local world
 
--- Puts the given boxes in the given state with their own buttons.
-local function setPower(paired, on)
-    local total = 0
+-- Puts the given boxes at the switch's place in the given state with their own buttons; boxes elsewhere stay.
+local function setPower(sw, paired, on)
+    local here = placeOf(sw)
+    local total, elsewhere = 0, 0
     for _, b in ipairs(boxes()) do
         if indexOf(paired, b.id) then
             local btn = childSwitch(b.actor)
             if btn then
-                total = total + 1
-                if btn:IsOn() ~= on then pcall(function() btn:ToggleSwitch() end) end
+                if here and placeOf(b.actor) == here then
+                    total = total + 1
+                    if btn:IsOn() ~= on then pcall(function() btn:ToggleSwitch() end) end
+                else
+                    elsewhere = elsewhere + 1
+                end
             end
         end
     end
+    log("power %s at %s: %d boxes here, %d elsewhere", on and "on" or "off", tostring(here), total, elsewhere)
     say(string.format("Power %s (%d junction box%s)", on and "on" or "off", total, total == 1 and "" or "es"))
     if role == "host" then send("power", on and "1" or "0", tostring(total)) end
 end
@@ -385,7 +440,7 @@ local function watchSwitches()
             local on = r.sw:IsOn()
             if on ~= r.on then
                 r.on = on
-                if switches[id] and role ~= "guest" then setPower(switches[id], on) end
+                if switches[id] and role ~= "guest" then setPower(r.sw, switches[id], on) end
             end
         end
     end
@@ -395,6 +450,7 @@ end
 
 -- Boxes paired with the switch being placed.
 local pending = {}
+local pendingPlace           -- where those boxes stand: the switch must be built there too
 local aimed
 local nearest, nearestD      -- closest box in reach, for the failure text
 
@@ -416,7 +472,10 @@ local function aimedBox()
             if len < AIM_RANGE and (not nearestD or len < nearestD) then nearest, nearestD = b, len end
             if len > 1 and len < AIM_RANGE then
                 local c = (d.X * fw.X + d.Y * fw.Y + d.Z * fw.Z) / len
-                if c > AIM_COS and (not bestCos or c > bestCos) and onBoat(b.actor) then best, bestCos = b, c end
+                if c > AIM_COS and (not bestCos or c > bestCos) then
+                    local place = placeOf(b.actor)
+                    if place then best, bestCos, b.place = b, c, place end
+                end
             end
         end
     end
@@ -512,7 +571,11 @@ local function swapBlueprints()
                 for _, e in ipairs(building) do if not e.bp and not e.bpBefore[key] and not q then q = e end end
             end
             if not q then return end
-            swapParts(components(a, MESH_CLASS), true)
+            local meshes = components(a, MESH_CLASS)
+            swapParts(meshes, true)
+            -- The main switch's plate lies in the surface it stands on. On the boat the blueprint ignores its parent's
+            -- collision, elsewhere it waits for ever, blocked by the floor (IsBlocked, BlockingActor).
+            for _, m in ipairs(meshes) do m:SetCollisionEnabled(0) end
             if not q.bp then
                 -- Placed: the player goes on placing remote switches, not junction boxes.
                 local c = q.placement
@@ -521,6 +584,7 @@ local function swapBlueprints()
                     c.CurrentItem = cloneItem
                 end
             end
+            if not q.bp then log("remote switch blueprint: %s", key) end
             q.bp, q.loc, q.seen = key, a:K2_GetActorLocation(), os.time()
         end)
     end
@@ -540,47 +604,62 @@ local function onPlacement(c)
     end
     swappedHologram = true
     swapParts(hologramComps(c), true, c.DynamicMaterialInstance)
+    readLocations()
     aimed = aimedBox()
+    if aimed and pendingPlace and aimed.place ~= pendingPlace then
+        c.CanPlace = false
+        c.FailureReason = FText(string.format("That box is at %s; this switch's boxes are at %s",
+            placeName(aimed.place), placeName(pendingPlace)))
+        aimed = nil
+        return
+    end
     if aimed then
         c.CanPlace = true
         c.FailureReason = FText("")
         return
     end
-    -- Boat only, as it was meant to be for now (Bemno, 2026-12-07). A junction box
-    -- under the hood would also refuse "Blocked output" because of its sockets; the
-    -- switch hides those, so that one reason is accepted. Every other refusal of the
-    -- game stays - a switch must not end up inside another part.
-    local reason = tostring(c.FailureReason)
-    local boat = false
+    if #pending == 0 then
+        c.CanPlace = false
+        c.FailureReason = FText(nearest
+            and string.format("Aim at a junction box on the boat or at a location and press E to pair it (nearest box %d cm)", math.floor(nearestD))
+            or "Aim at a junction box on the boat or at a location and press E to pair it")
+        return
+    end
+    -- The switch goes where its boxes are: on the boat, or within the same location.
+    local here
     pcall(function()
         local at = c.AttachToComponent
         if at and at:IsValid() then
             local owner = at:GetOwner()
-            boat = owner and owner:IsValid() and onBoat(owner)
+            if owner and owner:IsValid() and onBoat(owner) then here = "boat" end
+        end
+        if not here and pendingPlace ~= "boat" then
+            local comps = hologramComps(c)
+            if comps[1] then here = placeAt(comps[1]:K2_GetComponentLocation()) end
         end
     end)
-    if #pending == 0 then
+    if here ~= pendingPlace then
         c.CanPlace = false
-        c.FailureReason = FText(nearest
-            and string.format("Aim at a junction box on the boat and press E to pair it (nearest box %d cm)", nearestD)
-            or "Aim at a junction box on the boat and press E to pair it")
+        c.FailureReason = FText("Remote switch: build it at " .. placeName(pendingPlace))
         return
     end
-    if not boat then
-        c.CanPlace = false
-        c.FailureReason = FText("Remote switch: build it on the boat")
-        return
+    -- The junction box under the hood refuses "Blocked output" because of its sockets, which
+    -- the switch hides. Every other refusal of the game stays; the game puts one per line.
+    if c.CanPlace then return end
+    local rest = {}
+    for line in c.FailureReason:ToString():gmatch("[^\r\n]+") do
+        if line ~= "Blocked output" then rest[#rest + 1] = line end
     end
-    if not c.CanPlace and reason == "Blocked output" then
+    local reason = table.concat(rest, "\n")
+    if reason == "" then
         c.CanPlace = true
         c.FailureReason = FText("")
         return
     end
-    -- Anything else stays as the game says it: that text on screen is the answer to
-    -- "why can't I place it", and the log line makes it survive into a report.
-    if not c.CanPlace and reason ~= lastRefused then
+    c.FailureReason = FText(reason)
+    if reason ~= lastRefused then
         lastRefused = reason
-        log("placement refused: %s (%d paired, on the boat)", reason, #pending)
+        log("placement refused: %s (%d paired, at %s)", (reason:gsub("\n", " / ")), #pending, tostring(pendingPlace))
     end
 end
 
@@ -591,10 +670,12 @@ local function onFabricate(c)
         local i = indexOf(pending, b.id)
         if i then
             table.remove(pending, i)
+            if #pending == 0 then pendingPlace = nil end
             say(string.format("Unpaired junction box (%d paired)", #pending))
         else
             pending[#pending + 1] = b.id
-            say(string.format("Paired: junction box %d", #pending))
+            pendingPlace = b.place
+            say(string.format("Paired: junction box %d at %s", #pending, placeName(b.place)))
         end
         ExecuteInGameThread(function()
             local ok, e = pcall(function() c:CancelFabrication({}, {}) end)
@@ -602,8 +683,7 @@ local function onFabricate(c)
         end)
         return
     end
-    -- As before: without a pairing the switch could do nothing, and there is no way
-    -- to pair it after it is built (Bemno, 2026-12-07).
+    -- Without a pairing the switch could do nothing, and it cannot be paired once built.
     if #pending == 0 then return end
     -- The game keeps the item of a build in its queue and task list, and a save that names the mod's item
     -- cannot be loaded (even without the mod). So the remote switch is built as the plain junction box it is.
@@ -614,7 +694,7 @@ local function onFabricate(c)
     for _, b in ipairs(boxes()) do before[b.id] = true end
     for _, a in ipairs(blueprints()) do bpBefore[a:GetFullName()] = true end
     building[#building + 1] = { ids = pending, before = before, bpBefore = bpBefore, placement = c }
-    pending = {}
+    pending, pendingPlace = {}, nil
     log("building a remote switch with %d pairings", #building[#building].ids)
 end
 
@@ -649,7 +729,10 @@ local function handleCoop(msg)
         end
         local got = 0
         for _ in pairs(map) do got = got + 1 end
-        if got ~= 0 then log("co-op: the host has %d remote switches", got) end
+        if got ~= gotCount then
+            gotCount = got
+            log("co-op: the host has %d remote switches", got)
+        end
         switches = map
     elseif kind == "add" and role == "host" then
         local sw = (msg[3] or ""):sub(2)
@@ -713,6 +796,8 @@ LoopInGameThreadWithDelay(100, function()
         if not okC then log("co-op: %s", tostring(errC)) end
         local ok, err = pcall(ensureItem, pc)
         if not ok then log("item: %s", tostring(err)) end
+        ok, err = pcall(readLocations)
+        if not ok then log("locations: %s", tostring(err)) end
         ok, err = pcall(scanSwitches, pc)
         if not ok then log("scan: %s", tostring(err)) end
     end
