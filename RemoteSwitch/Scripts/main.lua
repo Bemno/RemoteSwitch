@@ -10,14 +10,14 @@
     location of the map (the game's own places, the ones that greet the player on arrival, each
     within its arrival distance). A switch only ever turns boxes at its own place. It needs at
     least one pairing. The junction box it is under the hood would refuse "Blocked output" because
-    of its sockets; the switch hides those, so that one reason is accepted and every other refusal
-    of the game stays. In Caretakers Multiplayer both players see and flip every switch.
+    of its sockets and "Requires flat surface" on walls and slopes; the switch hides the sockets and
+    is a flat plate, so those two reasons are accepted and every other refusal of the game stays. In Caretakers Multiplayer both players see and flip every switch.
 
     The built switch is an ordinary junction box to the game (the save keeps it as one); the mod
     knows it by its save id in switches.txt and dresses it as the main switch every session.
 ]]
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 local UNLOCK_LEVEL = 3
 local GAMEPLAY_LIB = "/Script/Voyage.Default__VoyageGameplayBlueprintFunctionLibrary"
 local AIM_RANGE = 600       -- cm from the camera
@@ -33,9 +33,10 @@ local SOURCE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity.DA_Ca
 local SOURCE_NAME = "DA_Cable_Extender_Electricity"
 local ITEM_NAME = "DA_RemoteSwitch"
 local CLONE_ITEM = "/Game/Data/Assets/Cable/DA_Cable_Extender_Electricity." .. ITEM_NAME
-local ICON_ITEM = "DA_Module_Signal_Switch"
+local ICON = "/Game/UI/Icons/PlayerEnhancers/IconPower.IconPower"
 local EXTENDER_CLASS = "BP_Cable_Extender_Socket_Electric_C"
 local MAIN_SWITCH = "/Game/Data/Switches/DA_BoatMainSwitch.DA_BoatMainSwitch"
+local LIGHT_MATERIAL = "/Game/AssetSets/Modules/PowerCabinet/Materials/M_PowerLightBoat.M_PowerLightBoat"
 local PLACEMENT = "/Game/Blueprints/Fabrication/BP_FabricationPlacementComponent.BP_FabricationPlacementComponent_C"
 local MESSAGE_CLASS = "/Game/UI/Game/Message/BP_ResourceMessage.BP_ResourceMessage_C"
 local PERSIST_CLASS = "/Script/Voyage.VoyagePersistentActorComponent"
@@ -177,6 +178,13 @@ local function placeName(place)
     return place or "nowhere"
 end
 
+local function placeWhere(place)
+    if place == "boat" then return "on the boat" end
+    return "at " .. placeName(place)
+end
+
+local function boxCount(n) return n == 1 and "1 box" or (n .. " boxes") end
+
 local function childSwitch(actor)
     for _, c in ipairs(components(actor, CAC_CLASS)) do
         local sw = c.ChildActor
@@ -236,11 +244,12 @@ local function ensureItem(pc)
             cloneItem.Name = FText(TITLE)
             cloneItem.Description = FText(DESCRIPTION)
             pcall(function()
-                for _, e in ipairs(vault:GetAllItems() or {}) do
-                    local it = e
-                    pcall(function() it = e:get() end)
-                    if it:IsValid() and it:GetFName():ToString() == ICON_ITEM then cloneItem.Icon = it.Icon end
+                local icon = StaticFindObject(ICON)
+                if not (icon and icon:IsValid()) then
+                    LoadAsset(ICON)
+                    icon = StaticFindObject(ICON)
                 end
+                if icon and icon:IsValid() then cloneItem.Icon = icon end
             end)
         end
     end
@@ -338,9 +347,12 @@ local function convert(actor)
         for _, c in ipairs(components(actor, SCENE_CLASS)) do
             local m = meshName(c)
             if m == "cable_extender" or m == "SM_Socket_Electrical_Output" then c:SetVisibility(false, false) end
-            -- The box's collision cube stands over the plate and catches E before the lever; its grab box stays for grab and saw.
-            -- The socket views would offer "Connect" in the air.
-            if m == "SM_Cable_Extender" or className(c) == "VoyageModuleSocketViewComponent" then c:SetCollisionEnabled(0) end
+            -- The box's collision cube stands over the plate and catches E before the lever, its grab box offers to pick
+            -- the switch up (it is taken down with the dismantler instead), and the socket views would offer "Connect".
+            local cls = className(c)
+            if m == "SM_Cable_Extender" or cls == "VoyageModuleSocketViewComponent" or cls == "VoyageAdjustGrabBoxComponent" then
+                c:SetCollisionEnabled(0)
+            end
         end
         -- The button's own base stays after the construction script adds the main switch's.
         for _, c in ipairs(components(sw, MESH_CLASS)) do
@@ -349,6 +361,32 @@ local function convert(actor)
         log("remote switch ready: %s", actor:GetFName():ToString())
     end
     return sw
+end
+
+-- The light on the lever (slot 1 of its Handle) shows the state: green on, red off. It is the boat main
+-- switch's own light material with HasPower and HasResources set, which makes it glow.
+local function setLight(sw, on)
+    local handle
+    for _, c in ipairs(components(sw, MESH_CLASS)) do
+        if c:GetFName():ToString() == "Handle" then handle = c end
+    end
+    if not handle or handle:GetNumMaterials() < 2 then return end
+    local mid = handle:GetMaterial(1)
+    if not (mid and mid:IsValid() and mid:GetFName():ToString():find("^RemoteSwitchLight")) then
+        local mat = StaticFindObject(LIGHT_MATERIAL)
+        if not (mat and mat:IsValid()) then
+            LoadAsset(LIGHT_MATERIAL)
+            mat = StaticFindObject(LIGHT_MATERIAL)
+        end
+        if not (mat and mat:IsValid()) then return end
+        mid = handle:CreateDynamicMaterialInstance(1, mat, FName("RemoteSwitchLight"))
+        if not (mid and mid:IsValid()) then return end
+        mid:SetVectorParameterValue(FName("EmissiveMultiplier"), { R = 0.01, G = 0.01, B = 0.01, A = 1 })
+        mid:SetScalarParameterValue(FName("HasPower"), 1)
+        mid:SetScalarParameterValue(FName("HasResources"), 1)
+        mid:SetScalarParameterValue(FName("HasRequirements"), 1)
+    end
+    mid:SetVectorParameterValue(FName("EmissiveStateMultiplier"), { R = on and 0 or 1, G = on and 1 or 0, B = 0, A = 1 })
 end
 
 -- Switches placed but not yet found as built boxes: { ids = paired, before = box ids and bpBefore = blueprints that
@@ -381,7 +419,7 @@ local function setPower(sw, paired, on)
     if role == "host" then send("power", on and "1" or "0", tostring(total)) end
 end
 
-local function scanSwitches(pc)
+local function scanSwitches(pc, fast)
     local key = pc:GetFullName() .. tostring(pc:GetAddress())
     if key ~= world then world, remotes, building = key, {}, {} end
     local found = {}
@@ -405,11 +443,17 @@ local function scanSwitches(pc)
             end
             if not switches[b.id] then return end
             found[b.id] = true
+            if fast and remotes[b.id] then return end
             local sw = convert(b.actor)
             if not sw then return end
             local r = remotes[b.id]
             if r then r.sw, r.missing = sw, 0 else remotes[b.id] = { sw = sw, on = sw:IsOn(), missing = 0 } end
+            pcall(setLight, sw, sw:IsOn())
         end)
+    end
+    if fast then
+        if changed then save() if role == "host" then sendAll() end end
+        return
     end
     for i = #building, 1, -1 do
         local q = building[i]
@@ -440,6 +484,7 @@ local function watchSwitches()
             local on = r.sw:IsOn()
             if on ~= r.on then
                 r.on = on
+                pcall(setLight, r.sw, on)
                 if switches[id] and role ~= "guest" then setPower(r.sw, switches[id], on) end
             end
         end
@@ -592,9 +637,20 @@ end
 
 local swappedHologram = false
 local lastRefused            -- the game's last refusal text, so it is logged once
+local lastRemotePlacement = 0
+
+-- Pairings live only while the switch's blueprint is in hand: putting it away drops them.
+local function dropPairing()
+    if #pending == 0 then return end
+    say(string.format("Pairing cancelled (%s %s)", boxCount(#pending), placeWhere(pendingPlace)))
+    pending, pendingPlace = {}, nil
+end
+
+local ACCEPTED_REFUSALS = { ["Blocked output"] = true, ["Requires flat surface"] = true }
 
 local function onPlacement(c)
     if not isRemoteItem(c.CurrentItem) then
+        dropPairing()
         if swappedHologram then
             swappedHologram = false
             swapParts(hologramComps(c), false)
@@ -603,16 +659,10 @@ local function onPlacement(c)
         return
     end
     swappedHologram = true
+    lastRemotePlacement = os.clock()
     swapParts(hologramComps(c), true, c.DynamicMaterialInstance)
     readLocations()
     aimed = aimedBox()
-    if aimed and pendingPlace and aimed.place ~= pendingPlace then
-        c.CanPlace = false
-        c.FailureReason = FText(string.format("That box is at %s; this switch's boxes are at %s",
-            placeName(aimed.place), placeName(pendingPlace)))
-        aimed = nil
-        return
-    end
     if aimed then
         c.CanPlace = true
         c.FailureReason = FText("")
@@ -640,15 +690,16 @@ local function onPlacement(c)
     end)
     if here ~= pendingPlace then
         c.CanPlace = false
-        c.FailureReason = FText("Remote switch: build it at " .. placeName(pendingPlace))
+        c.FailureReason = FText(string.format("Paired with %s %s: build the switch there",
+            boxCount(#pending), placeWhere(pendingPlace)))
         return
     end
-    -- The junction box under the hood refuses "Blocked output" because of its sockets, which
-    -- the switch hides. Every other refusal of the game stays; the game puts one per line.
+    -- Refusals that only concern the junction box under the hood are dropped (see the top of the
+    -- file). Every other refusal of the game stays; the game puts one per line.
     if c.CanPlace then return end
     local rest = {}
     for line in c.FailureReason:ToString():gmatch("[^\r\n]+") do
-        if line ~= "Blocked output" then rest[#rest + 1] = line end
+        if not ACCEPTED_REFUSALS[line] then rest[#rest + 1] = line end
     end
     local reason = table.concat(rest, "\n")
     if reason == "" then
@@ -673,9 +724,15 @@ local function onFabricate(c)
             if #pending == 0 then pendingPlace = nil end
             say(string.format("Unpaired junction box (%d paired)", #pending))
         else
+            local dropped = ""
+            if pendingPlace and b.place ~= pendingPlace then
+                dropped = string.format("; unpaired %s %s", boxCount(#pending), placeWhere(pendingPlace))
+                pending = {}
+            end
             pending[#pending + 1] = b.id
             pendingPlace = b.place
-            say(string.format("Paired: junction box %d at %s", #pending, placeName(b.place)))
+            lastRefused = nil
+            say(string.format("Paired: junction box %d %s%s", #pending, placeWhere(b.place), dropped))
         end
         ExecuteInGameThread(function()
             local ok, e = pcall(function() c:CancelFabrication({}, {}) end)
@@ -800,6 +857,13 @@ LoopInGameThreadWithDelay(100, function()
         if not ok then log("locations: %s", tostring(err)) end
         ok, err = pcall(scanSwitches, pc)
         if not ok then log("scan: %s", tostring(err)) end
+    end
+    -- The game updates the placement about 30 times a second while a blueprint is in hand.
+    if #pending > 0 and os.clock() - lastRemotePlacement > 1 then dropPairing() end
+    -- Right after a build the new box is dressed within a tick instead of showing as a junction box for up to a second.
+    if tick % 10 ~= 0 and #building > 0 then
+        local okB, errB = pcall(scanSwitches, pc, true)
+        if not okB then log("scan: %s", tostring(errB)) end
     end
     local ok, err = pcall(watchSwitches)
     if not ok then log("watch: %s", tostring(err)) end
